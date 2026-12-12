@@ -1,0 +1,100 @@
+# The Mac step of the Apple TV builds (docs/PORTING.md step 5, tools/mac_shaders.py): a game's tvOS MSL sources compiled to tvOS metallibs (tools/mac_tvos_shaders.py) and its
+# offline pipeline archive (runtime/dm/gfx/tools/pso_offline.py --platform tvos), on a GitHub-hosted Apple Silicon runner.
+# Inputs come from a draft release of this private repository (INPUT_TAG: inputs.tar, or inputs.tar.part-* pieces under 2 GiB = b-<chain>.img +
+# dm/{shader_pairs,pso_pairs,shader_map,pso_manifest}.tsv), never from the repository itself. Outputs go back as assets of a new draft release
+# shaders-output-<run id> (the compiled image in pieces under 2 GiB, pso/, logs): release assets do not count against the 500 MB artifact storage of a
+# private repository on the Free plan. Delete both draft releases once downloaded. No keys, no RomFS, no game code leave the laptop.
+name: mac-shaders
+on:
+  workflow_dispatch:   # only by hand or tools/mac_shaders.py: a run needs a game's inputs
+    inputs:
+      input_tag: {description: 'draft release holding inputs.tar (shaders-input-<key>)', required: true}
+      depth: {description: "the game's NVN depth mode, its profile's depth_mode (gl or zero)", required: true}
+      runner: {description: 'runner label: macos-26 (built Batman on 2026-12-08; xcode-27 was never acquired)', default: 'macos-26'}
+      xcode: {description: 'Xcode to select', default: '/Applications/Xcode_26.6.app'}
+permissions:
+  contents: write   # gh release download of a draft release
+concurrency: {group: mac-shaders, cancel-in-progress: false}
+jobs:
+  build:
+    runs-on: ${{ inputs.runner || 'macos-26' }}
+    timeout-minutes: 300
+    env:
+      GH_TOKEN: ${{ github.token }}
+      INPUT_TAG: ${{ inputs.input_tag }}   # tools/mac_shaders.py passes the game's; no default, so a forgotten one fails instead of building another game
+      DEPTH: ${{ inputs.depth }}
+      XCODE: ${{ inputs.xcode || '/Applications/Xcode_26.6.app' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain
+        run: |
+          set -x
+          sudo xcode-select -s "$XCODE"   # Xcode 27.2: the SDK the laptop builds with (xtool); macos-26 runners have Xcode 26.x only
+          sw_vers; xcodebuild -version; ls -d /Applications/Xcode*.app
+          sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize; df -h "$PWD"
+          xcrun -sdk appletvos -f metal || xcodebuild -downloadComponent MetalToolchain
+          xcrun -sdk appletvos --show-sdk-version
+          xcrun -sdk appletvos metal --version
+          xcrun -sdk appletvos metal-tt -version || true
+          xcrun -sdk appletvos metal-tt -help 2>&1 | grep -i -E 'version-min|-arch|tvos|platform' | head -40 || true
+
+      - name: Probe (no game data)
+        continue-on-error: true   # metal-tt for tvOS 27 needs Xcode 27; the libraries do not
+        run: |
+          set -x
+          mkdir -p probe && cd probe
+          cat > t.metal <<'EOF'
+          #include <metal_stdlib>
+          using namespace metal;
+          struct V { float4 p [[position]] [[invariant]]; };
+          vertex V vs(uint i [[vertex_id]]) { V o; o.p = float4(float(i & 1), float(i >> 1), 0, 1); return o; }
+          fragment float4 fs(V v [[stage_in]]) { return float4(v.p.xy, 0, 1); }
+          kernel void k(device float *b [[buffer(0)]], uint i [[thread_position_in_grid]]) { b[i] = isnan(b[i]) ? 0 : b[i] * 2; }
+          EOF
+          xcrun -sdk appletvos metal -c -O1 -mtvos-version-min=18.0 -fmetal-math-mode=relaxed -fpreserve-invariance -fwrapv t.metal -o t.air
+          xcrun -sdk appletvos metallib t.air -o t.metallib
+          printf '{"libraries":[{"label":"t","path":"%s/t.metallib"}],"function_descriptors":{"library_function_descriptors":[{"label":"t.k","library":"lib:t","name":"k"}]},"pipeline_descriptors":{"compute_pipeline_descriptors":[{"compute_function_descriptor":"fnd:t.k"}]}}' "$PWD" > k.mtl4-json
+          ok=0
+          for f in "-tvos-version-min 27.0" "-tvos-version-min 26.0"; do
+            if xcrun -sdk appletvos metal-tt -arch applegpu_g18p $f k.mtl4-json -o "k$(echo $f | tr -dc 0-9).mtl4a"; then echo "metal-tt tvOS OK with: $f"; ok=1; fi
+          done
+          xcrun -sdk iphoneos metal-tt -arch applegpu_g18p -ios-version-min 27.0 k.mtl4-json -o k-ios.mtl4a && echo "metal-tt iOS OK" || true
+          ls -la
+          test $ok = 1
+
+      - name: Inputs
+        run: |
+          gh release download "$INPUT_TAG" -p 'inputs.tar*' -D in --repo "$GITHUB_REPOSITORY"
+          if ls in/inputs.tar.part-* >/dev/null 2>&1; then cat in/inputs.tar.part-* > in/inputs.tar && rm in/inputs.tar.part-*; fi
+          tar -xf in/inputs.tar -C in && rm in/inputs.tar
+          ls -la in in/dm
+          echo "CHAIN=$(basename in/b-*.img .img)" >> "$GITHUB_ENV"
+
+      - name: Compile libraries (tvOS metallibs)
+        run: |
+          python3 -m venv .venv && .venv/bin/pip install --quiet lz4
+          mkdir -p out
+          .venv/bin/python -I tools/mac_tvos_shaders.py "in/$CHAIN.img" "out/$CHAIN" --jobs "$(sysctl -n hw.ncpu)" 2>&1 | tee out/compile.log
+
+      - name: Pipeline archive (tvOS, applegpu_g18p)
+        continue-on-error: true   # optional: the TV builds its own archive (DM_PSO_MTL4)
+        run: |
+          .venv/bin/python -I runtime/dm/gfx/tools/pso_offline.py --msl "out/$CHAIN" --out out/pso --work work/pso \
+            --pairs in/dm/shader_pairs.tsv --pairs in/dm/pso_pairs.tsv --shader-map in/dm/shader_map.tsv --manifest in/dm/pso_manifest.tsv \
+            --gpu g18p --platform tvos --os-min 27.0 --depth "$DEPTH" 2>&1 | tee out/pso.log
+          cp work/pso/*.log out/ 2>/dev/null || true
+          ls -la out/pso
+
+      - name: Outputs (draft release assets)
+        if: always()
+        run: |
+          set -x
+          rm -rf "out/$CHAIN" in   # the image holds the same files
+          cd out
+          if [ -f "$CHAIN.img" ]; then shasum -a 256 "$CHAIN.img" > "$CHAIN.img.sha256"; split -b 1900m -d -a 2 "$CHAIN.img" "$CHAIN.img.part-" && rm "$CHAIN.img"; fi
+          [ -d pso ] && tar -cf pso.tar pso && rm -rf pso
+          ls -la
+          TAG="shaders-output-$GITHUB_RUN_ID"
+          gh release create "$TAG" --draft --repo "$GITHUB_REPOSITORY" --title "$TAG" --notes "mac-shaders run $GITHUB_RUN_ID (input $INPUT_TAG)" --target "$GITHUB_SHA"
+          for f in *; do [ -s "$f" ] || continue; gh release upload "$TAG" "$f" --repo "$GITHUB_REPOSITORY" --clobber; done   # an empty file: HTTP 400 Bad Content-Length

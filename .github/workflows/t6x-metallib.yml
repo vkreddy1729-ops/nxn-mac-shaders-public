@@ -1,0 +1,50 @@
+# tekken6x (Tekken 6 Xbox 360 on tvOS, ~/nxnative-appletv4k-A19/work/tekken6x): its reNut MSL shader entries compiled to one tvOS
+# metallib each. Input: draft release INPUT_TAG with inputs.tar (in/o<offset>.metal). Output: draft release t6x-metallib-<run id>
+# with metallibs.tar (out/o<offset>.metallib, plus failed.txt). Same flags as the device compile (plume_metal.cpp): Metal 3.0, no fast math.
+name: t6x-metallib
+on:
+  workflow_dispatch:
+    inputs:
+      input_tag: {description: 'draft release holding inputs.tar', required: true}
+permissions:
+  contents: write
+concurrency: {group: t6x-metallib, cancel-in-progress: false}
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 120
+    env:
+      GH_TOKEN: ${{ github.token }}
+      INPUT_TAG: ${{ inputs.input_tag }}
+    steps:
+      - name: Toolchain
+        run: |
+          set -x
+          sudo xcode-select -s /Applications/Xcode_26.6.app || true
+          xcodebuild -version; sysctl -n hw.ncpu
+          xcrun -sdk appletvos -f metal || xcodebuild -downloadComponent MetalToolchain
+          xcrun -sdk appletvos metal --version
+      - name: Inputs
+        run: |
+          gh release download "$INPUT_TAG" -p 'inputs.tar' -D dl --repo "$GITHUB_REPOSITORY"
+          tar -xf dl/inputs.tar && ls in | wc -l
+      - name: Compile
+        run: |
+          mkdir -p out
+          cat > one.sh <<'SH'
+          #!/bin/bash
+          f="$1"; b=$(basename "$f" .metal)
+          if ! xcrun -sdk appletvos metal -std=metal3.0 -fno-fast-math -mtvos-version-min=26.0 "$f" -o "out/$b.metallib" 2> "out/$b.err"; then
+            echo "$b" >> out/failed.txt
+          else
+            rm -f "out/$b.err"
+          fi
+          SH
+          chmod +x one.sh
+          time (ls in/*.metal | xargs -P "$(sysctl -n hw.ncpu)" -n 1 ./one.sh)
+          ls out/*.metallib | wc -l; touch out/failed.txt; wc -l out/failed.txt; head -c 3000 out/*.err 2>/dev/null | head -60 || true
+      - name: Outputs
+        run: |
+          tar -cf metallibs.tar out
+          ls -la metallibs.tar
+          gh release create "t6x-metallib-${{ github.run_id }}" metallibs.tar --draft --title "t6x metallibs ${{ github.run_id }}" --notes "tekken6x metallibs" --repo "$GITHUB_REPOSITORY"
